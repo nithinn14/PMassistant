@@ -1419,6 +1419,672 @@ class AllocationTransactionProcessor:
                     }
 
     # ------------------------------------------------------------------
+    # Rebalancing Transfer Operation
+    # ------------------------------------------------------------------
+    def transfer_assignments(
+        self,
+        project_name: str,
+        transfers: List[Dict[str, Any]],
+        attempt_id: str,
+        expected_employee_balances: Dict[str, Dict[str, float]],
+        expected_task_hours: Dict[str, float],
+    ) -> Dict[str, Any]:
+        """
+        Transfer already-assigned tasks between employees within one project.
+
+        The complete proposal is validated before any writes. All transfers
+        are committed together or recovered together if an operation fails.
+        """
+        if not project_name or not str(project_name).strip():
+            raise ValueError("Valid project_name required.")
+
+        if not attempt_id or not str(attempt_id).strip():
+            raise ValueError("Valid attempt_id required.")
+
+        if not transfers:
+            return {"status": "no_changes", "transferred_hours": 0.0}
+
+        project_name = str(project_name).strip()
+        attempt_id = str(attempt_id).strip()
+        assigned_table = f"{project_name}_Assigned"
+
+        # Validate request structure before acquiring locks.
+        required_fields = {
+            "task_id",
+            "source_employee_id",
+            "target_employee_id",
+        }
+        normalized_transfers = []
+        seen_task_ids = set()
+
+        for transfer in transfers:
+            if not isinstance(transfer, dict):
+                raise ValueError("Every transfer must be a dictionary.")
+
+            missing = required_fields - set(transfer)
+            if missing:
+                raise ValueError(
+                    f"Transfer is missing required fields: {sorted(missing)}"
+                )
+
+            task_id = _normalize_id(transfer["task_id"])
+            source_id = _normalize_id(transfer["source_employee_id"])
+            target_id = _normalize_id(transfer["target_employee_id"])
+
+            if not task_id or not source_id or not target_id:
+                raise ValueError(
+                    "Task ID, source employee ID and target employee ID "
+                    "must all be provided."
+                )
+
+            if source_id == target_id:
+                raise ValueError(
+                    f"Task '{task_id}' cannot be transferred to its current employee."
+                )
+
+            if task_id in seen_task_ids:
+                raise ValueError(
+                    f"Duplicate task '{task_id}' in rebalance proposal."
+                )
+
+            seen_task_ids.add(task_id)
+            normalized_transfers.append({
+                "task_id": task_id,
+                "source_employee_id": source_id,
+                "target_employee_id": target_id,
+            })
+
+        with self.backend.transaction(JOURNAL_TABLE):
+            with self.backend.transaction("employees"):
+                with self.backend.transaction(assigned_table):
+
+                    # Recover unfinished transactions before starting another.
+                    self.check_and_recover_unfinished()
+
+                    # Prevent an attempt ID from being reused by another
+                    # transaction type.
+                    existing_tx = self._get_transaction(
+                        attempt_id, project_name
+                    )
+
+                    if existing_tx:
+                        if existing_tx.get("corrupted"):
+                            raise RuntimeError(
+                                "Existing transaction journal record is corrupted: "
+                                f"{existing_tx.get('corruption_error')}"
+                            )
+
+                        if existing_tx.get("transaction_type") != "REBALANCE":
+                            raise ValueError(
+                                f"Attempt ID '{attempt_id}' already belongs "
+                                "to a different transaction type."
+                            )
+
+                        tx_state = existing_tx.get("state")
+
+                        if tx_state == STATE_COMMITTED:
+                            details = existing_tx.get("details", {})
+                            task_records = details.get("tasks", [])
+                            return {
+                                "status": "committed",
+                                "project_name": project_name,
+                                "attempt_id": attempt_id,
+                                "transferred_tasks": len(task_records),
+                                "transferred_hours": float(
+                                    sum(float(t.get("hours", 0.0)) for t in task_records)
+                                ),
+                                "tasks": task_records,
+                            }
+
+                        if tx_state == STATE_ROLLED_BACK:
+                            raise ValueError(
+                                f"Rebalance attempt '{attempt_id}' has already "
+                                "been rolled back. Use a new attempt ID."
+                            )
+
+                        if tx_state == STATE_NEEDS_REVIEW:
+                            raise RuntimeError(
+                                f"Rebalance attempt '{attempt_id}' requires "
+                                "manual review."
+                            )
+
+                        raise RuntimeError(
+                            f"Rebalance attempt '{attempt_id}' is in unexpected "
+                            f"state '{tx_state}'."
+                        )
+
+                    # Load and validate current employee records.
+                    employees_df, id_col = self._validate_and_load_employees()
+
+                    if not id_col:
+                        raise RuntimeError(
+                            "Rebalancing requires a stable employee ID column."
+                        )
+
+                    # Load the project's existing assignments.
+                    if not self.backend.exists(assigned_table):
+                        raise ValueError(
+                            f"No assignments found for project '{project_name}'."
+                        )
+
+                    tasks_df = self.backend.read(assigned_table)
+
+                    if tasks_df.empty:
+                        raise ValueError(
+                            f"No assignments found for project '{project_name}'."
+                        )
+
+                    required_task_columns = {
+                        "task_id",
+                        "Assigned_Employee",
+                        "Assigned_Employee_ID",
+                        "task_status",
+                        "time_days",
+                        "assigned_role",
+                    }
+                    missing_columns = required_task_columns - set(tasks_df.columns)
+
+                    if missing_columns:
+                        raise RuntimeError(
+                            "Project assignment table is missing required "
+                            f"columns: {sorted(missing_columns)}"
+                        )
+
+                    if "allocation_attempt_id" not in tasks_df.columns:
+                        raise RuntimeError(
+                            "Project assignment table is missing "
+                            "'allocation_attempt_id'."
+                        )
+
+                    # Build unique task and employee lookup maps.
+                    task_indices = {}
+                    for index, row in tasks_df.iterrows():
+                        task_id = _normalize_id(row.get("task_id"))
+                        if not task_id:
+                            raise RuntimeError(
+                                "Assignment table contains an empty task ID."
+                            )
+                        if task_id in task_indices:
+                            raise RuntimeError(
+                                f"Duplicate task ID '{task_id}' in assignment table."
+                            )
+                        task_indices[task_id] = index
+
+                    employee_indices = {}
+                    for index, row in employees_df.iterrows():
+                        employee_id = _normalize_id(row.get(id_col))
+                        if not employee_id:
+                            raise RuntimeError(
+                                "Employee table contains an empty employee ID."
+                            )
+                        if employee_id in employee_indices:
+                            raise RuntimeError(
+                                f"Duplicate employee ID '{employee_id}'."
+                            )
+                        employee_indices[employee_id] = index
+
+                    # Validate snapshot structure and completeness.
+                    if not isinstance(expected_employee_balances, dict):
+                        raise ValueError("Expected employee balance snapshots must be a dictionary.")
+
+                    if not isinstance(expected_task_hours, dict):
+                        raise ValueError("Expected task-hours snapshots must be a dictionary.")
+
+                    affected_employee_ids = {
+                        employee_id
+                        for transfer in normalized_transfers
+                        for employee_id in (
+                            transfer["source_employee_id"],
+                            transfer["target_employee_id"],
+                        )
+                    }
+
+                    proposed_task_ids = {
+                        transfer["task_id"] for transfer in normalized_transfers
+                    }
+
+                    def normalize_snapshot_keys(snapshot, label):
+                        normalized = {}
+
+                        for raw_key, value in snapshot.items():
+                            key = _normalize_id(raw_key)
+
+                            if not key:
+                                raise ValueError(f"Empty ID in {label}.")
+
+                            if key in normalized:
+                                raise ValueError(
+                                    f"Duplicate normalized ID '{key}' in {label}."
+                                )
+
+                            normalized[key] = value
+
+                        return normalized
+
+
+                    normalized_balance_snapshots = normalize_snapshot_keys(
+                        expected_employee_balances, "employee balance snapshots"
+                    )
+
+                    normalized_task_snapshots = normalize_snapshot_keys(
+                        expected_task_hours, "task-hours snapshots"
+                    )
+
+                    if set(normalized_balance_snapshots) != affected_employee_ids:
+                        raise ValueError(
+                            "Employee balance snapshots do not match the affected employees."
+                        )
+
+                    if set(normalized_task_snapshots) != proposed_task_ids:
+                        raise ValueError(
+                            "Task-hours snapshots do not match the proposed tasks."
+                        )
+
+                    tolerance = 1e-6
+
+                    for employee_id in affected_employee_ids:
+                        if employee_id not in employee_indices:
+                            raise ValueError(
+                                f"Employee ID '{employee_id}' does not exist."
+                            )
+
+                        snapshot = normalized_balance_snapshots[employee_id]
+
+                        if not isinstance(snapshot, dict) or not {
+                            "Free_Hours", "Allocated_Hours"
+                        }.issubset(snapshot):
+                            raise ValueError(
+                                f"Invalid balance snapshot for employee '{employee_id}'."
+                            )
+
+                        if isinstance(snapshot["Free_Hours"], bool) or isinstance(
+                            snapshot["Allocated_Hours"], bool
+                        ):
+                            raise ValueError(
+                                f"Boolean balance values are invalid for employee '{employee_id}'."
+                            )
+
+                        try:
+                            expected_free = float(snapshot["Free_Hours"])
+                            expected_allocated = float(snapshot["Allocated_Hours"])
+                        except (TypeError, ValueError):
+                            raise ValueError(
+                                f"Invalid balance values for employee '{employee_id}'."
+                            )
+
+                        if not math.isfinite(expected_free) or not math.isfinite(expected_allocated):
+                            raise ValueError(
+                                f"Non-finite balance snapshot for employee '{employee_id}'."
+                            )
+
+                        employee_index = employee_indices[employee_id]
+
+                        try:
+                            current_free = float(
+                                employees_df.at[employee_index, "Free_Hours"]
+                            )
+                            current_allocated = float(
+                                employees_df.at[employee_index, "Allocated_Hours"]
+                            )
+                        except (TypeError, ValueError):
+                            raise RuntimeError(
+                                f"Invalid current hour balances for employee '{employee_id}'."
+                            )
+
+                        if not math.isfinite(current_free) or not math.isfinite(current_allocated):
+                            raise RuntimeError(
+                                f"Non-finite current hour balances for employee '{employee_id}'."
+                            )
+
+                        if (
+                            abs(current_free - expected_free) > tolerance
+                            or abs(current_allocated - expected_allocated) > tolerance
+                        ):
+                            raise ValueError(
+                                f"Employee '{employee_id}' balances have changed since "
+                                "the proposal was generated. Proposal is stale."
+                            )
+
+                    # Validate task-hours snapshot values.
+                    for task_id, expected_hours in normalized_task_snapshots.items():
+                        if isinstance(expected_hours, bool):
+                            raise ValueError(
+                                f"Boolean expected hours are invalid for task '{task_id}'."
+                            )
+                        try:
+                            expected_hours = float(expected_hours)
+                        except (TypeError, ValueError):
+                            raise ValueError(
+                                f"Invalid expected hours for task '{task_id}'."
+                            )
+
+                        if not math.isfinite(expected_hours) or expected_hours < 0:
+                            raise ValueError(
+                                f"Invalid expected hours for task '{task_id}'."
+                            )
+
+                        normalized_task_snapshots[task_id] = expected_hours
+
+                    config = load_config()
+                    role_map = config.get("role_map", {})
+                    working_hours = _get_working_hours_per_day(config)
+
+                    affected_employees: Dict[str, Dict[str, Any]] = {}
+                    affected_tasks: List[Dict[str, Any]] = []
+                    total_transferred_hours = 0.0
+
+                    def get_employee_record(employee_id: str):
+                        if employee_id not in employee_indices:
+                            raise ValueError(
+                                f"Employee ID '{employee_id}' does not exist."
+                            )
+                        return employee_indices[employee_id]
+
+                    def track_employee(employee_id: str, employee_index: Any):
+                        employee_key = employee_id
+
+                        if employee_key not in affected_employees:
+                            employee_row = employees_df.loc[employee_index]
+                            free_hours = float(employee_row["Free_Hours"])
+                            allocated_hours = float(employee_row["Allocated_Hours"])
+
+                            affected_employees[employee_key] = {
+                                "employee_key": employee_key,
+                                "employee_id": employee_id,
+                                "employee_name": employee_row["Employee_Name"],
+                                "hours_delta": 0.0,
+                                "original_free_hours": free_hours,
+                                "intended_free_hours": free_hours,
+                                "original_allocated_hours": allocated_hours,
+                                "intended_allocated_hours": allocated_hours,
+                                "original_current_project": _clean_str(
+                                    employee_row.get("Current_Project", "")
+                                ),
+                                "intended_current_project": _clean_str(
+                                    employee_row.get("Current_Project", "")
+                                ),
+                            }
+
+                        return affected_employees[employee_key]
+
+                    # Validate every transfer and calculate net balance changes.
+                    # No persistent writes occur in this section.
+                    for transfer in normalized_transfers:
+                        task_id = transfer["task_id"]
+                        source_id = transfer["source_employee_id"]
+                        target_id = transfer["target_employee_id"]
+
+                        if task_id not in task_indices:
+                            raise ValueError(
+                                f"Task '{task_id}' no longer exists in this project."
+                            )
+
+                        task_index = task_indices[task_id]
+                        task_row = tasks_df.loc[task_index]
+
+                        current_source_id = _normalize_id(
+                            task_row.get("Assigned_Employee_ID")
+                        )
+
+                        if current_source_id != source_id:
+                            raise ValueError(
+                                f"Task '{task_id}' has changed assignment. "
+                                f"Expected source '{source_id}', found "
+                                f"'{current_source_id or 'none'}'. Proposal is stale."
+                            )
+
+                        if _clean_str(task_row.get("task_status")).lower() != "assigned":
+                            raise ValueError(
+                                f"Task '{task_id}' is not currently in assigned status."
+                            )
+
+                        source_index = get_employee_record(source_id)
+                        target_index = get_employee_record(target_id)
+
+                        source_name = _clean_str(
+                            employees_df.at[source_index, "Employee_Name"]
+                        )
+                        target_name = _clean_str(
+                            employees_df.at[target_index, "Employee_Name"]
+                        )
+
+                        if _clean_str(task_row.get("Assigned_Employee")) != source_name:
+                            raise ValueError(
+                                f"Task '{task_id}' employee name and employee ID "
+                                "do not match."
+                            )
+
+                        raw_days = task_row.get("time_days")
+                        valid_days = _validate_duration(raw_days)
+
+                        if valid_days is None:
+                            raise ValueError(
+                                f"Task '{task_id}' has an invalid duration."
+                            )
+
+                        hours = float(valid_days * working_hours)
+
+                        expected_hours = normalized_task_snapshots[task_id]
+
+                        if abs(hours - expected_hours) > tolerance:
+                            raise ValueError(
+                                f"Task '{task_id}' duration has changed since the proposal "
+                                "was generated. Proposal is stale."
+                            )
+
+                        raw_role = _clean_str(task_row.get("assigned_role"))
+                        required_role = raw_role.split(",")[0].strip()
+                        required_role = role_map.get(
+                            required_role, required_role
+                        )
+
+                        target_role = _clean_str(
+                            employees_df.at[target_index, "Role"]
+                        )
+
+                        if target_role.lower() != required_role.lower():
+                            raise ValueError(
+                                f"Employee '{target_name}' does not have the "
+                                f"required role '{required_role}' for task '{task_id}'."
+                            )
+
+                        source_record = track_employee(source_id, source_index)
+                        target_record = track_employee(target_id, target_index)
+
+                        # Positive delta means more allocated hours.
+                        source_record["hours_delta"] -= hours
+                        target_record["hours_delta"] += hours
+
+                        original_employee = _clean_str(
+                            task_row.get("Assigned_Employee")
+                        )
+                        original_employee_id = current_source_id
+                        original_status = _clean_str(task_row.get("task_status"))
+                        original_attempt_id = _clean_str(
+                            task_row.get("allocation_attempt_id")
+                        )
+
+                        tasks_df.at[task_index, "Assigned_Employee"] = target_name
+                        tasks_df.at[task_index, "Assigned_Employee_ID"] = target_id
+
+                        affected_tasks.append({
+                            "task_id": task_id,
+                            "existed_originally": True,
+                            "assigned_role": required_role,
+                            "time_days": valid_days,
+                            "hours": hours,
+                            "original_assigned_employee": original_employee,
+                            "original_assigned_employee_id": original_employee_id,
+                            "original_task_status": original_status,
+                            "original_allocation_attempt_id": (
+                                original_attempt_id or None
+                            ),
+                            "intended_assigned_employee": target_name,
+                            "intended_assigned_employee_id": target_id,
+                            "intended_task_status": original_status,
+                            "intended_allocation_attempt_id": (
+                                original_attempt_id or None
+                            ),
+                        })
+
+                        total_transferred_hours += hours
+
+                    # Calculate final balances using net changes across all transfers.
+                    for employee_id, record in affected_employees.items():
+                        employee_index = employee_indices[employee_id]
+                        delta = float(record["hours_delta"])
+
+                        intended_free = (
+                            record["original_free_hours"] - delta
+                        )
+                        intended_allocated = (
+                            record["original_allocated_hours"] + delta
+                        )
+
+                        if intended_free < -0.000001:
+                            raise ValueError(
+                                f"Employee '{record['employee_name']}' would have "
+                                "insufficient free hours after rebalancing."
+                            )
+
+                        if intended_allocated < -0.000001:
+                            raise ValueError(
+                                f"Employee '{record['employee_name']}' would have "
+                                "negative allocated hours after rebalancing."
+                            )
+
+                        record["intended_free_hours"] = max(0.0, intended_free)
+                        record["intended_allocated_hours"] = max(
+                            0.0, intended_allocated
+                        )
+
+                        employees_df.at[
+                            employee_index, "Free_Hours"
+                        ] = record["intended_free_hours"]
+
+                        employees_df.at[
+                            employee_index, "Allocated_Hours"
+                        ] = record["intended_allocated_hours"]
+
+                    # Prepare task dataframe without changing allocation provenance.
+                    tasks_df = tasks_df.where(pd.notnull(tasks_df), None)
+
+                    # Stage 1: Persist the complete transaction before writes.
+                    tx_record = {
+                        "attempt_id": attempt_id,
+                        "project_name": project_name,
+                        "transaction_type": "REBALANCE",
+                        "state": STATE_PREPARED,
+                        "details": {
+                            "employees": affected_employees,
+                            "tasks": affected_tasks,
+                        },
+                        "notes": "Rebalancing transaction prepared.",
+                    }
+                    self._record_transaction(tx_record)
+
+                    try:
+                        # Stage 2: Apply and verify employee balance changes.
+                        self.backend.write("employees", employees_df)
+
+                        expected_employees = {
+                            key: {
+                                "employee_id": record["employee_id"],
+                                "employee_name": record["employee_name"],
+                                "expected_free_hours": record["intended_free_hours"],
+                                "expected_allocated_hours": record[
+                                    "intended_allocated_hours"
+                                ],
+                                "expected_current_project": record[
+                                    "intended_current_project"
+                                ],
+                            }
+                            for key, record in affected_employees.items()
+                        }
+
+                        self._verify_employees_write(expected_employees)
+
+                        self._update_transaction_state(
+                            project_name, attempt_id, STATE_EMPLOYEES_APPLIED
+                        )
+
+                        # Stage 3: Apply and verify task assignment changes.
+                        self.backend.write(assigned_table, tasks_df)
+
+                        expected_tasks = [
+                            {
+                                "task_id": task["task_id"],
+                                "expected_assigned_employee": task[
+                                    "intended_assigned_employee"
+                                ],
+                                "expected_assigned_employee_id": task[
+                                    "intended_assigned_employee_id"
+                                ],
+                                "expected_task_status": task[
+                                    "intended_task_status"
+                                ],
+                                "expected_attempt_id": task[
+                                    "intended_allocation_attempt_id"
+                                ],
+                            }
+                            for task in affected_tasks
+                        ]
+
+                        self._verify_assignments_write(
+                            assigned_table, expected_tasks
+                        )
+
+                        self._update_transaction_state(
+                            project_name, attempt_id, STATE_ASSIGNMENTS_APPLIED
+                        )
+
+                        # Stage 4: Commit only after both writes are verified.
+                        self._update_transaction_state(
+                            project_name,
+                            attempt_id,
+                            STATE_COMMITTED,
+                            notes="Rebalancing committed successfully.",
+                        )
+
+                    except Exception as exc:
+                        failure_note = (
+                            f"Rebalancing failed after PREPARED: {exc}"
+                        )
+
+                        try:
+                            recovery_result = self.recover_transaction(
+                                attempt_id,
+                                project_name=project_name,
+                                extra_notes=failure_note,
+                            )
+
+                            if recovery_result.get("state") == STATE_NEEDS_REVIEW:
+                                raise RuntimeError(
+                                    f"{failure_note}; recovery requires manual "
+                                    f"review: {recovery_result.get('notes')}"
+                                ) from exc
+
+                        except Exception as recovery_exc:
+                            if recovery_exc is exc:
+                                raise
+
+                            raise RuntimeError(
+                                f"{failure_note}; recovery also failed: "
+                                f"{recovery_exc}"
+                            ) from exc
+
+                        raise
+
+                    return {
+                        "status": "committed",
+                        "project_name": project_name,
+                        "attempt_id": attempt_id,
+                        "transferred_tasks": len(affected_tasks),
+                        "transferred_hours": float(total_transferred_hours),
+                        "tasks": affected_tasks,
+                    }
+
+    # ------------------------------------------------------------------
     # Rollback Operation
     # ------------------------------------------------------------------
 
@@ -1533,10 +2199,16 @@ class AllocationTransactionProcessor:
                         }
 
                     details = tx["details"]
-                    total_hours = sum(
-                        float(emp.get("hours_delta", 0.0))
-                        for emp in details.get("employees", {}).values()
-                    )
+                    if tx.get("transaction_type") == "REBALANCE":
+                        total_hours = sum(
+                            float(task.get("hours", 0.0))
+                            for task in details.get("tasks", [])
+                        )
+                    else:
+                        total_hours = sum(
+                            float(emp.get("hours_delta", 0.0))
+                            for emp in details.get("employees", {}).values()
+                        )
                     count_records = len(details.get("tasks", []))
 
                     return {
