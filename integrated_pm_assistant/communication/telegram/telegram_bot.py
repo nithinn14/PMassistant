@@ -30,12 +30,16 @@ Supported commands:
 """
 
 import asyncio
+from collections import deque
+from dataclasses import dataclass, field
 import json
 import os
 import sys
+import threading
 import time
 from datetime import datetime
 from pathlib import Path
+from typing import Callable, Optional
 
 # Bootstrap: allow running from repo root
 _APP_ROOT = Path(__file__).resolve().parents[2]
@@ -126,10 +130,12 @@ class TelegramBot:
             "allowed_updates": ["message"],
         }
         result = self._call("getUpdates", payload, timeout=25)
-        updates = result.get("result", [])
-        if updates:
-            self._offset = updates[-1]["update_id"] + 1
-        return updates
+        return result.get("result", [])
+
+    def acknowledge_update(self, update_id: int) -> None:
+        next_offset = int(update_id) + 1
+        if next_offset > self._offset:
+            self._offset = next_offset
 
 
 # ---------------------------------------------------------------------------
@@ -504,76 +510,326 @@ def _update_resolution(outdir: Path, project_name: str, resolution: str) -> None
 
 
 # ---------------------------------------------------------------------------
+# Shared per-token poller, active-run registry, and central dispatcher
+# ---------------------------------------------------------------------------
+
+@dataclass
+class _RegisteredRun:
+    project_name: str
+    run_id: str
+    expected_chat_id: str
+    handlers: dict[str, Callable] = field(default_factory=dict)
+
+
+class _SharedTokenPoller:
+    """
+    Single shared Telegram getUpdates poller and dispatcher for one bot token.
+    Thread-safe across multiple pipeline threads/event loops.
+    """
+
+    def __init__(self, token: str, default_chat_id: str):
+        self.token = token
+        self.bot = TelegramBot(token=token, chat_id=default_chat_id)
+        self._lock = threading.Lock()
+        self._active_runs: dict[str, _RegisteredRun] = {}
+        self._processed_update_ids: set[int] = set()
+        self._processed_order: deque[int] = deque(maxlen=1000)
+        self._thread: Optional[threading.Thread] = None
+
+    def register_run(
+        self,
+        project_name: str,
+        run_id: str,
+        expected_chat_id: str,
+        handlers: Optional[dict[str, Callable]] = None,
+    ) -> None:
+        default_handlers: dict[str, Callable] = {
+            "approveexternalhiring": lambda bot, chat_id, text, run: handle_approve_external_hiring(
+                bot,
+                chat_id,
+                text=text,
+                project_name=run.project_name,
+                expected_run_id=run.run_id,
+            ),
+            "addemployee": lambda bot, chat_id, text, run: handle_add_employee(
+                bot, chat_id, text
+            ),
+            "rebalancetasks": lambda bot, chat_id, text, run: handle_rebalance_tasks(
+                bot, chat_id
+            ),
+        }
+        if handlers:
+            default_handlers.update(handlers)
+
+        with self._lock:
+            self._active_runs[run_id] = _RegisteredRun(
+                project_name=project_name,
+                run_id=run_id,
+                expected_chat_id=str(expected_chat_id or "").strip(),
+                handlers=default_handlers,
+            )
+            if self._thread is None or not self._thread.is_alive():
+                self._thread = threading.Thread(
+                    target=self._run_loop,
+                    name=f"telegram_shared_poller_{id(self)}",
+                    daemon=True,
+                )
+                self._thread.start()
+
+    def unregister_run(self, run_id: str) -> None:
+        with self._lock:
+            self._active_runs.pop(run_id, None)
+
+    def active_run_count(self) -> int:
+        with self._lock:
+            return len(self._active_runs)
+
+    def _has_active_runs(self) -> bool:
+        with self._lock:
+            return bool(self._active_runs)
+
+    def _run_loop(self) -> None:
+        asyncio.run(self._async_poll_loop())
+
+    async def _async_poll_loop(self) -> None:
+        while True:
+            if not self._has_active_runs():
+                with self._lock:
+                    if not self._active_runs:
+                        self._thread = None
+                        return
+
+            try:
+                updates = await asyncio.to_thread(self.bot.get_updates)
+            except Exception as exc:
+                print(f"[Telegram] Shared poller getUpdates error: {exc}")
+                await asyncio.sleep(2.0)
+                continue
+
+            for update in updates:
+                if not self._has_active_runs():
+                    break
+                try:
+                    await asyncio.to_thread(self._process_update, update)
+                except Exception as exc:
+                    print(f"[Telegram] Shared dispatcher error: {exc}")
+                    break
+
+            await asyncio.sleep(0.5)
+
+    def _is_duplicate_update(self, update_id) -> bool:
+        """Return True if update_id was already successfully processed."""
+        if update_id is None:
+            return False
+        with self._lock:
+            return update_id in self._processed_update_ids
+
+    def _mark_update_processed(self, update_id) -> None:
+        """Record update_id as processed and advance bot offset."""
+        if update_id is None:
+            return
+        with self._lock:
+            if update_id not in self._processed_update_ids:
+                if (
+                    self._processed_order.maxlen is not None
+                    and len(self._processed_order) >= self._processed_order.maxlen
+                ):
+                    evicted = self._processed_order.popleft()
+                    self._processed_update_ids.discard(evicted)
+                self._processed_order.append(update_id)
+                self._processed_update_ids.add(update_id)
+            self.bot.acknowledge_update(update_id)
+
+    def _process_update(self, update: dict) -> None:
+        update_id = update.get("update_id")
+        if self._is_duplicate_update(update_id):
+            if update_id is not None:
+                with self._lock:
+                    self.bot.acknowledge_update(update_id)
+            return
+
+        msg = update.get("message") or {}
+        user_chat_id = str(msg.get("chat", {}).get("id", "")).strip()
+        text = str(msg.get("text") or "").strip()
+        if not text or not user_chat_id:
+            self._mark_update_processed(update_id)
+            return
+
+        with self._lock:
+            active_runs = dict(self._active_runs)
+
+        if not active_runs:
+            return
+
+        authorized_runs = [
+            r
+            for r in active_runs.values()
+            if not r.expected_chat_id or r.expected_chat_id == user_chat_id
+        ]
+        if not authorized_runs:
+            self.bot.send(
+                user_chat_id,
+                "Unauthorized: your chat is not authorized for any active pipeline run.",
+            )
+            self._mark_update_processed(update_id)
+            return
+
+        parts = text.split()
+        first_token = parts[0] if parts else ""
+        cmd = first_token.lower().replace("_", "").replace("/", "")
+
+        if cmd == "approveexternalhiring":
+            supplied_run_id = parts[1].strip() if len(parts) == 2 else ""
+            if not supplied_run_id:
+                self.bot.send(
+                    user_chat_id,
+                    "Invalid command format.\n\n"
+                    "Please supply the run ID:\n"
+                    "  /approve_external_hiring <run_id>",
+                )
+                self._mark_update_processed(update_id)
+                return
+
+            target_run = active_runs.get(supplied_run_id)
+            if target_run is None:
+                self.bot.send(
+                    user_chat_id,
+                    f"Approval rejected: run_id '{supplied_run_id}' is not active or has ended.",
+                )
+                self._mark_update_processed(update_id)
+                return
+
+            if target_run.expected_chat_id and target_run.expected_chat_id != user_chat_id:
+                self.bot.send(
+                    user_chat_id,
+                    f"Unauthorized: you are not authorized to approve run_id '{supplied_run_id}'.",
+                )
+                self._mark_update_processed(update_id)
+                return
+
+            handler = target_run.handlers.get("approveexternalhiring")
+            if handler is None:
+                raise RuntimeError("No approval handler registered for this run.")
+
+            handler(self.bot, user_chat_id, text, target_run)
+            self._mark_update_processed(update_id)
+            return
+
+        if cmd == "addemployee" or _get_state(user_chat_id).get("step"):
+            target_run = authorized_runs[0]
+            handler = target_run.handlers.get("addemployee")
+            if handler is None:
+                raise RuntimeError("No add-employee handler registered for this run.")
+
+            handler(self.bot, user_chat_id, text, target_run)
+            self._mark_update_processed(update_id)
+            return
+
+        if cmd == "rebalancetasks":
+            target_run = authorized_runs[0]
+            handler = target_run.handlers.get("rebalancetasks")
+            if handler is None:
+                raise RuntimeError("No rebalance handler registered for this run.")
+
+            handler(self.bot, user_chat_id, text, target_run)
+            self._mark_update_processed(update_id)
+            return
+
+        hints = "\n".join(
+            f"  /approve_external_hiring {r.run_id} ({r.project_name})"
+            for r in authorized_runs
+        )
+        self.bot.send(
+            user_chat_id,
+            "Unknown command.\n\n"
+            "Available commands:\n"
+            r"  /add\_employee" "\n"
+            f"{hints}\n"
+            r"  /rebalance\_tasks",
+        )
+        self._mark_update_processed(update_id)
+
+
+_POLLERS_LOCK = threading.Lock()
+_POLLERS: dict[str, _SharedTokenPoller] = {}
+
+
+def _get_or_create_poller(token: str, default_chat_id: str) -> _SharedTokenPoller:
+    with _POLLERS_LOCK:
+        poller = _POLLERS.get(token)
+        if poller is None:
+            poller = _SharedTokenPoller(token=token, default_chat_id=default_chat_id)
+            _POLLERS[token] = poller
+        return poller
+
+
+# ---------------------------------------------------------------------------
 # Async listener — spawned by ResourceValidationAgent as an asyncio.Task
 # ---------------------------------------------------------------------------
 
-async def run_telegram_listener(project_name: str, run_id: str | None = None) -> None:
+async def run_telegram_listener(
+    project_name: str,
+    run_id: str | None = None,
+    chat_id: str | None = None,
+) -> None:
     """
-    Async Telegram polling loop run as a background asyncio.Task inside
-    ResourceValidationAgent during a resource shortage wait period.
+    Register this pipeline run with the shared per-token Telegram poller and
+    wait until cancelled by ResourceValidationAgent.
 
-    Usage inside ResourceValidationAgent:
-        bot_task = asyncio.create_task(run_telegram_listener(project_name, run_id=run_id))
-        # ... dual-watch wait loop ...
-        bot_task.cancel()
-
-    Uses asyncio.to_thread() for blocking requests calls so the ADK event loop
-    is never blocked. Stops automatically when the task is cancelled.
+    Uses asyncio.to_thread() for blocking HTTP calls so the ADK event loop
+    is never blocked. Unregisters only this run on cancellation/exit.
     """
     try:
-        token, chat_id = _load_telegram_config()
+        token, configured_chat_id = _load_telegram_config()
     except EnvironmentError as exc:
         print(f"Telegram bot not started: {exc}")
         return
 
-    bot = TelegramBot(token=token, chat_id=chat_id)
-    print("[Embedded] Telegram bot listening for PM commands...")
+    effective_chat_id = str(chat_id if chat_id is not None else configured_chat_id).strip()
+    effective_run_id = str(run_id or f"anon:{project_name}").strip()
+
+    poller = _get_or_create_poller(token=token, default_chat_id=configured_chat_id)
+    poller.register_run(
+        project_name=project_name,
+        run_id=effective_run_id,
+        expected_chat_id=effective_chat_id,
+    )
+    print(f"[Embedded] Registered '{project_name}' (run_id={effective_run_id}) on shared Telegram poller.")
 
     approve_cmd = (
-        f"/approve_external_hiring {run_id}"
+        f"/approve_external_hiring {effective_run_id}"
         if run_id
         else "/approve_external_hiring <run_id>"
     )
-    bot.reply(
-        f"PM Bot active - waiting for your decision on {project_name}!\n\n"
-        "Available commands:\n"
-        r"  /add\_employee - Add a team member" "\n"
-        f"  {approve_cmd} - Approve external hire\n"
-        r"  /rebalance\_tasks - Trigger reassignment"
-    )
-
     try:
-        while True:
-            # Run the blocking HTTP long-poll in a thread so the ADK event loop
-            # (and all other ADK agents) continue to run concurrently.
-            # asyncio.to_thread requires Python 3.9+.
-            updates = await asyncio.to_thread(bot.get_updates)
-
-            for update in updates:
-                msg = update.get("message", {})
-                user_chat_id = str(msg.get("chat", {}).get("id", ""))
-                text = msg.get("text", "").strip()
-                if text:
-                    # Handlers do file I/O -- run in thread to stay non-blocking
-                    await asyncio.to_thread(
-                        _dispatch,
-                        bot,
-                        user_chat_id,
-                        text,
-                        project_name,
-                        run_id,
-                    )
-
-            # Yield back to the event loop so the dual-watch loop can run
-            await asyncio.sleep(0.5)
-
-    except asyncio.CancelledError:
-        # Raised by ResourceValidationAgent when the shortage is resolved
-        bot.reply(
-            f"Shortage resolved for {project_name}.\n"
-            "The system is resuming the assignment pipeline. Bot going offline."
+        await asyncio.to_thread(
+            poller.bot.send,
+            effective_chat_id,
+            f"PM Bot active - waiting for your decision on {project_name}!\n\n"
+            "Available commands:\n"
+            r"  /add\_employee - Add a team member" "\n"
+            f"  {approve_cmd} - Approve external hire\n"
+            r"  /rebalance\_tasks - Trigger reassignment",
         )
-        print("[Embedded] Telegram bot stopped - shortage resolved.")
+    except Exception as exc:
+        print(f"[Telegram] Startup reply failed for '{project_name}': {exc}")
+
+    stop_wait = asyncio.Event()
+    try:
+        await stop_wait.wait()
+    except asyncio.CancelledError:
+        try:
+            await asyncio.to_thread(
+                poller.bot.send,
+                effective_chat_id,
+                f"Shortage resolved for {project_name}.\n"
+                "The system is resuming the assignment pipeline. Bot going offline.",
+            )
+        except Exception:
+            pass
+        print(f"[Embedded] Telegram listener stopped for '{project_name}' (run_id={effective_run_id}).")
+    finally:
+        poller.unregister_run(effective_run_id)
 
 
 # ---------------------------------------------------------------------------
@@ -616,6 +872,8 @@ def main():
                 text = msg.get("text", "").strip()
                 if text:
                     _dispatch(bot, user_chat_id, text)
+                if update.get("update_id") is not None:
+                    bot.acknowledge_update(update["update_id"])
 
         except KeyboardInterrupt:
             print("\nBot stopped.")
